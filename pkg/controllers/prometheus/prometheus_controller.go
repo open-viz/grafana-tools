@@ -19,15 +19,18 @@ package prometheus
 import (
 	"context"
 	"fmt"
+	"time"
 
 	openvizapi "go.openviz.dev/apimachinery/apis/openviz/v1alpha1"
 	"go.openviz.dev/grafana-tools/pkg/detector"
+	"go.openviz.dev/grafana-tools/pkg/grafana"
 	"go.openviz.dev/grafana-tools/pkg/rancherutil"
 
 	"github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring"
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	core "k8s.io/api/core/v1"
 	rbac "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -62,6 +65,10 @@ const (
 	presetsMonitoring    = "monitoring-presets"
 	appBindingPrometheus = "default-prometheus"
 	appBindingGrafana    = "default-grafana"
+
+	// A Grafana reinstall invalidates the registered token without changing cluster state,
+	// so the default Prometheus is rechecked periodically.
+	grafanaAuthRecheckInterval = 10 * time.Minute
 
 	clusterLabelKey    = "cluster"
 	clusterUIDLabelKey = "cluster_uid"
@@ -204,6 +211,9 @@ func (r *PrometheusReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, err
 	}
 
+	if isDefault && r.bc != nil {
+		return ctrl.Result{RequeueAfter: grafanaAuthRecheckInterval}, nil
+	}
 	return ctrl.Result{}, nil
 }
 
@@ -428,6 +438,14 @@ func (r *PrometheusReconciler) SetupClusterForPrometheus(ctx context.Context, pr
 		return obj
 	}
 
+	var grafanaAuthStale bool
+	if isDefault && r.bc != nil && rb.Annotations[RegisteredKey] == state {
+		grafanaAuthStale, err = r.isGrafanaAuthStale(ctx, prom.Namespace)
+		if err != nil {
+			return err
+		}
+	}
+
 	// fix legacy deployments
 	if rb.Annotations[RegisteredKey] == "true" {
 		rbvt, err = cu.CreateOrPatch(context.TODO(), r.kc, &rb, applyMarkers)
@@ -439,6 +457,7 @@ func (r *PrometheusReconciler) SetupClusterForPrometheus(ctx context.Context, pr
 		return nil
 	} else if r.bc != nil &&
 		(rb.Annotations[RegisteredKey] != state ||
+			grafanaAuthStale ||
 			(rancherToken != nil && rb.Annotations[tokenIDKey] != rancherToken.TokenID)) {
 		var projectId string
 		if !isDefault {
@@ -503,6 +522,26 @@ func (r *PrometheusReconciler) SetupClusterForPrometheus(ctx context.Context, pr
 	}
 
 	return nil
+}
+
+func (r *PrometheusReconciler) isGrafanaAuthStale(ctx context.Context, ns string) (bool, error) {
+	var ab appcatalog.AppBinding
+	err := r.kc.Get(ctx, client.ObjectKey{Namespace: ns, Name: appBindingGrafana}, &ab)
+	if apierrors.IsNotFound(err) {
+		klog.Infof("AppBinding %s/%s not found, re-registering", ns, appBindingGrafana)
+		return true, nil
+	} else if err != nil {
+		return false, err
+	}
+
+	ok, err := grafana.IsAuthorized(ctx, r.kc, &ab)
+	if err != nil {
+		return false, fmt.Errorf("failed to verify credentials of AppBinding %s/%s: %w", ns, appBindingGrafana, err)
+	}
+	if !ok {
+		klog.Infof("Grafana rejected credentials of AppBinding %s/%s, re-registering", ns, appBindingGrafana)
+	}
+	return !ok, nil
 }
 
 func (r *PrometheusReconciler) CreatePreset(p *monitoringv1.Prometheus, isDefault bool) error {
@@ -833,9 +872,10 @@ func (r *PrometheusReconciler) CreateGrafanaAppBinding(prom *monitoringv1.Promet
 
 			return obj
 		})
-		if e2 == nil {
-			klog.Infof("%s Grafana auth secret %s/%s", svt, authSecret.Namespace, authSecret.Name)
+		if e2 != nil {
+			return e2
 		}
+		klog.Infof("%s Grafana auth secret %s/%s", svt, authSecret.Namespace, authSecret.Name)
 	}
 
 	return err
@@ -938,9 +978,10 @@ func (r *PrometheusReconciler) CreatePersesAppBinding(prom *monitoringv1.Prometh
 
 			return obj
 		})
-		if e2 == nil {
-			klog.Infof("%s perses auth secret %s/%s", svt, authSecret.Namespace, authSecret.Name)
+		if e2 != nil {
+			return e2
 		}
+		klog.Infof("%s perses auth secret %s/%s", svt, authSecret.Namespace, authSecret.Name)
 	}
 
 	return err
