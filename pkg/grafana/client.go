@@ -19,7 +19,9 @@ package grafana
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"time"
 
@@ -45,18 +47,26 @@ func NewGrafanaClient(ctx context.Context, kc client.Client, ref *kmapi.ObjectRe
 }
 
 func newGrafanaClient(ctx context.Context, kc client.Client, ab *appcatalog.AppBinding) (*sdk.Client, error) {
+	cfg, httpClient, err := newHTTPClient(ctx, kc, ab)
+	if err != nil {
+		return nil, err
+	}
+	return sdk.NewClient(cfg.Addr, cfg.AuthConfig, httpClient)
+}
+
+func newHTTPClient(ctx context.Context, kc client.Client, ab *appcatalog.AppBinding) (*Config, *resty.Client, error) {
 	var authSecret *core.Secret
 	if ab.Spec.Secret != nil && ab.Spec.Secret.Name != "" {
 		var sec core.Secret
 		if err := kc.Get(ctx, client.ObjectKey{Namespace: ab.Namespace, Name: ab.Spec.Secret.Name}, &sec); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		authSecret = &sec
 	}
 
 	cfg, err := GetGrafanaConfig(ab, authSecret)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	httpClient := resty.New()
 	// Never let a single Grafana HTTP call block a reconcile indefinitely.
@@ -66,14 +76,47 @@ func newGrafanaClient(ctx context.Context, kc client.Client, ab *appcatalog.AppB
 	}
 	u, err := url.Parse(cfg.Addr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// use InsecureSkipVerify, if IP address is used for baseURL host
 	if ip := net.ParseIP(u.Hostname()); ip != nil && u.Scheme == "https" {
 		httpClient.SetTLSClientConfig(&tls.Config{InsecureSkipVerify: true})
 	}
 
-	return sdk.NewClient(cfg.Addr, cfg.AuthConfig, httpClient)
+	return cfg, httpClient, nil
+}
+
+// The SDK folds HTTP status codes into error strings, so the probe is made directly.
+func IsAuthorized(ctx context.Context, kc client.Client, ab *appcatalog.AppBinding) (bool, error) {
+	cfg, httpClient, err := newHTTPClient(ctx, kc, ab)
+	if err != nil {
+		return false, err
+	}
+	u, err := url.JoinPath(cfg.Addr, "api/org")
+	if err != nil {
+		return false, err
+	}
+
+	req := httpClient.R().SetContext(ctx)
+	if cfg.AuthConfig != nil {
+		if cfg.AuthConfig.BasicAuth != nil {
+			req.SetBasicAuth(cfg.AuthConfig.BasicAuth.Username, cfg.AuthConfig.BasicAuth.Password)
+		} else {
+			req.SetAuthToken(cfg.AuthConfig.BearerToken)
+		}
+	}
+	resp, err := req.Get(u)
+	if err != nil {
+		return false, err
+	}
+	switch resp.StatusCode() {
+	case http.StatusOK:
+		return true, nil
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return false, nil
+	default:
+		return false, fmt.Errorf("unexpected status %d from %s", resp.StatusCode(), u)
+	}
 }
 
 func GetGrafanaConfig(ab *appcatalog.AppBinding, authSecret *core.Secret) (*Config, error) {
