@@ -26,6 +26,7 @@ import (
 
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	monitoringv1alpha1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1alpha1"
+	core "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -104,6 +105,10 @@ func (r *AlertmanagerReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	autodba, err := r.GetAutoDBAService(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 
 	original := am.DeepCopy()
 
@@ -121,7 +126,7 @@ func (r *AlertmanagerReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
-	if err := r.SetupClusterForAlertmanager(ctx, &am, apisvc); err != nil {
+	if err := r.SetupClusterForAlertmanager(ctx, &am, apisvc, autodba); err != nil {
 		log.Error(err, "unable to setup Alertmanager config")
 		return ctrl.Result{}, err
 	}
@@ -129,7 +134,9 @@ func (r *AlertmanagerReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	return ctrl.Result{}, nil
 }
 
-func (r *AlertmanagerReconciler) SetupClusterForAlertmanager(ctx context.Context, am *monitoringv1.Alertmanager, apisvc *apiregistrationv1.APIService) error {
+// SetupClusterForAlertmanager sends alerts to AutoDBA when it is installed,
+// and to inbox-agent otherwise, so the two never mail the same alert.
+func (r *AlertmanagerReconciler) SetupClusterForAlertmanager(ctx context.Context, am *monitoringv1.Alertmanager, apisvc *apiregistrationv1.APIService, autodba *core.Service) error {
 	cr := monitoringv1alpha1.AlertmanagerConfig{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      amcfgName,
@@ -145,7 +152,15 @@ func (r *AlertmanagerReconciler) SetupClusterForAlertmanager(ctx context.Context
 	}
 
 	receiver := &amcfgSpec.Receivers[0]
-	if apisvc != nil {
+	if autodba != nil {
+		wh, err := r.autodbaWebhook(ctx, am.Namespace, autodba)
+		if err != nil {
+			return err
+		}
+		receiver.WebhookConfigs = append(receiver.WebhookConfigs, *wh)
+	} else if err := r.deleteAutoDBAToken(ctx, am.Namespace); err != nil {
+		return err
+	} else if apisvc != nil {
 		receiver.WebhookConfigs = append(receiver.WebhookConfigs, monitoringv1alpha1.WebhookConfig{
 			SendResolved: ptr.To(true),
 			URL:          ptr.To(fmt.Sprintf("https://%s.%s.svc:443/alerts", apisvc.Spec.Service.Name, apisvc.Spec.Service.Namespace)),
@@ -275,5 +290,6 @@ func (r *AlertmanagerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			apisvc := obj.(*apiregistrationv1.APIService)
 			return apisvc.Spec.Group == inboxAPIServiceGroup
 		}))).
+		Watches(&core.Service{}, stateHandler, builder.WithPredicates(predicate.NewPredicateFuncs(isAutoDBAReceiver))).
 		Complete(r)
 }
